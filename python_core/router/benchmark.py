@@ -22,24 +22,22 @@ Methodology:
   through lower tiers paying along the way). This is a true cost-upper-bound.
 """
 
-import asyncio
 import copy
 import math
 import random
-import time
 import warnings
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple, Any
 
 import numpy as np
 
-from ..engines.base import BaseEngine, InferenceRequest, InferenceResponse
+from ..engines.base import BaseEngine, InferenceRequest
 from .cascade_router import CascadeRouter, RouterConfig
 from .learned_router import (
     ThompsonSamplingRouter, ThompsonConfig, MDPRouter, MDPConfig,
     LinTSRouter, LinTSConfig,
 )
-from .baseline_routers import FrugalGPTRouter, RouteLLMRouter, BaselineConfig, _RewardModelScorer
+from .baseline_routers import FrugalGPTRouter, RouteLLMRouter, _RewardModelScorer
 from .orchestration_wrapper import OrchestrationWrapper
 from .intelligent_layers import IntelligentOrchestrator
 
@@ -74,9 +72,6 @@ class WorkloadItem:
     """A single request in the benchmark workload."""
     request: InferenceRequest
     reference_response: Optional[str] = None  # Optional gold response (e.g., from alpaca_eval `output`)
-    # Deprecated; retained for back-compat with older notebooks. Do NOT use for new metrics.
-    ground_truth: Optional[str] = None
-    optimal_tier: Optional[int] = None
 
 
 class QualityScorer:
@@ -117,6 +112,24 @@ def pareto_frontier(points: List[Tuple[str, float, float]]) -> List[Tuple[str, f
             frontier.append((name, cost, quality))
             best_quality = quality
     return frontier
+
+
+def _seed_everything(seed: int) -> None:
+    """Seed random/numpy/torch identically for every experiment code path.
+
+    Torch matters too — the reward model, sentence-transformers, and the
+    routellm BERT predictor all run on torch; inference is deterministic with
+    no_grad, but kernel selection and dropout initialization can vary otherwise.
+    """
+    random.seed(seed)
+    np.random.seed(seed)
+    try:
+        import torch
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except ImportError:
+        pass
 
 
 def _t_critical(n: int, alpha: float = 0.05) -> float:
@@ -291,19 +304,7 @@ class RouterBenchmark:
         original_workload = self.workload
         try:
             for seed in range(n_seeds):
-                random.seed(seed)
-                np.random.seed(seed)
-                # Seed torch too — reward model + sentence-transformers + the
-                # routellm BERT predictor all use torch under the hood. Inference
-                # is deterministic with no_grad, but kernel selection and dropout
-                # initialization can introduce subtle variation otherwise.
-                try:
-                    import torch
-                    torch.manual_seed(seed)
-                    if torch.cuda.is_available():
-                        torch.cuda.manual_seed_all(seed)
-                except ImportError:
-                    pass
+                _seed_everything(seed)
                 shuffled = list(original_workload)
                 random.shuffle(shuffled)
                 self.workload = shuffled
@@ -362,15 +363,7 @@ class RouterBenchmark:
         original_workload = self.workload
         try:
             for seed in range(n_seeds):
-                random.seed(seed)
-                np.random.seed(seed)
-                try:
-                    import torch
-                    torch.manual_seed(seed)
-                    if torch.cuda.is_available():
-                        torch.cuda.manual_seed_all(seed)
-                except ImportError:
-                    pass
+                _seed_everything(seed)
                 shuffled = list(original_workload)
                 random.shuffle(shuffled)
                 self.workload = shuffled

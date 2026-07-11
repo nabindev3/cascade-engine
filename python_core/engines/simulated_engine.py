@@ -9,8 +9,7 @@ benchmark → Pareto → figures) can be exercised end-to-end and so figures are
 
 import asyncio
 import random
-import time
-from typing import Any, Optional, Tuple, List
+from typing import List, Tuple
 
 from .base import (
     BaseEngine,
@@ -40,7 +39,10 @@ class CalibratedSimulatedEngine(BaseEngine):
     ) -> None:
         # Force the SIM: prefix so provenance can never be lost downstream.
         sim_id: str = engine_id if engine_id.startswith(SIM_PREFIX) else f"{SIM_PREFIX}{engine_id}"
-        super().__init__(engine_id=sim_id, tier=tier, config={})
+        # Base class reads these config keys for SLA latency estimation.
+        super().__init__(engine_id=sim_id, tier=tier, config={
+            "latency_p50_ms": latency_p50_ms, "latency_p99_ms": latency_p99_ms,
+        })
         self.cost_per_input_token: float = cost_per_input_token
         self.cost_per_output_token: float = cost_per_output_token
         self.latency_p50_ms: float = latency_p50_ms
@@ -54,13 +56,6 @@ class CalibratedSimulatedEngine(BaseEngine):
         n_in: int = max(1, len(request.prompt.split()))
         n_out: int = self.avg_output_tokens
         return n_in * self.cost_per_input_token + n_out * self.cost_per_output_token
-
-    # ----- latency estimate for SLA gating (uses the calibrated p50/p99) -----
-    def estimated_latency_ms(self, percentile: float = 0.5) -> float:
-        if percentile <= 0.5:
-            return self.latency_p50_ms
-        frac: float = min(1.0, (percentile - 0.5) / 0.49)
-        return self.latency_p50_ms + (self.latency_p99_ms - self.latency_p50_ms) * frac
 
     # ----- latency: calibrated log-normal -----
     def _sample_latency_ms(self) -> float:

@@ -12,12 +12,10 @@ from typing import Any, AsyncGenerator
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from .engines.base import BaseEngine, InferenceRequest
-from .engines.local_engine import OllamaEngine
-from .engines.cloud_engine import create_mid_tier_engine, create_premium_engine
+from .engines import build_engines_from_config
+from .engines.base import InferenceRequest
 from .router.cascade_router import CascadeRouter, RouterConfig
 from .monitor.event_logger import EventLogger
-from .monitor.sqlite_logger import instrument_inference
 from .config.loader import load_config
 
 
@@ -65,22 +63,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     global router_instance, logger_instance
 
     config = load_config()
-
-    # Build engines from config
-    engines: list[BaseEngine] = []
-
-    if config.get("engines", {}).get("local", {}).get("enabled", True):
-        engines.append(OllamaEngine(config=config.get("engines", {}).get("local", {})))
-
-    if config.get("engines", {}).get("mid", {}).get("enabled", True):
-        mid_cfg = config.get("engines", {}).get("mid", {})
-        if mid_cfg.get("api_key"):
-            engines.append(create_mid_tier_engine(mid_cfg))
-
-    if config.get("engines", {}).get("premium", {}).get("enabled", True):
-        premium_cfg = config.get("engines", {}).get("premium", {})
-        if premium_cfg.get("api_key"):
-            engines.append(create_premium_engine(premium_cfg))
+    engines = build_engines_from_config(config)
 
     # Build router
     router_cfg = RouterConfig(**config.get("router", {}))
@@ -111,7 +94,6 @@ app = FastAPI(
 
 
 @app.post("/infer", response_model=InferResponse)
-@instrument_inference
 async def infer(req: InferRequest) -> InferResponse:
     """Run inference through the adaptive cascade."""
     if not router_instance:

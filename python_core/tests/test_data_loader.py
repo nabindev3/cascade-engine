@@ -43,8 +43,7 @@ def test_load_autodetects_prompt_field():
     assert workload[0].reference_response == "4"
     assert workload[1].reference_response == "Paris"
     # Critical: the broken winner→optimal_tier mapping must be gone.
-    assert workload[0].optimal_tier is None
-    assert workload[1].optimal_tier is None
+    assert not hasattr(workload[0], "optimal_tier")
 
 
 def test_load_skips_empty_and_non_string_prompts():

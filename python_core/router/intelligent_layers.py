@@ -7,10 +7,7 @@ module-level singleton. This is intentional: in benchmarks, every router must
 get its own orchestrator so cache state cannot leak across runs.
 """
 
-import re
-import sqlite3
 from typing import Any, Optional
-
 
 
 class PrivacyFilter:
@@ -123,7 +120,6 @@ class IntelligentOrchestrator:
         sarcasm_threshold: float = 0.5,
         gatekeeper_device: int = -1,
     ):
-        from typing import Any
         self.privacy = PrivacyFilter()
         self.budget = TokenBudget(daily_budget_usd)
         self.classifier = GatekeeperClassifier(device=gatekeeper_device)

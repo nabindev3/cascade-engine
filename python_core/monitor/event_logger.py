@@ -12,13 +12,12 @@ Storage: JSON Lines (.jsonl) for easy analysis with pandas/DuckDB.
 """
 
 import json
-import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional
 
-from ..engines.base import FailureMode, InferenceRequest, InferenceResponse
+from ..engines.base import InferenceRequest, InferenceResponse
 from ..router.cascade_router import RoutingDecision
 
 

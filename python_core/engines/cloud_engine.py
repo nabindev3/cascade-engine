@@ -253,22 +253,6 @@ class OpenAIEngine(BaseEngine):
             return 0.9
         return 0.75
 
-    def _failure_response(
-        self, request: InferenceRequest, mode: FailureMode, latency: float, msg: str
-    ) -> InferenceResponse:
-        return InferenceResponse(
-            request_id=request.request_id,
-            engine_id=self.engine_id,
-            tier=self.tier,
-            content="",
-            confidence=0.0,
-            latency_ms=latency,
-            cost_usd=0.0,
-            success=False,
-            failure_mode=mode,
-            error_message=msg,
-        )
-
 
 # ─── Convenience Factories ────────────────────────────────────────────────────
 

@@ -22,13 +22,12 @@ rates vary with time-of-day, load, and recent history. The learned router
 adapts to non-stationary environments.
 """
 
-import asyncio
 import math
 import random
 import time
 import numpy as np
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..engines.base import (
     BaseEngine,
@@ -37,8 +36,51 @@ from ..engines.base import (
     InferenceRequest,
     InferenceResponse,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from .cascade_router import RoutingDecision
+
+
+def _complexity_bin(prompt: str, n_bins: int) -> int:
+    """Bin prompt complexity (length + lexical diversity) into [0, n_bins).
+
+    Shared by every router here so their context spaces are directly comparable.
+    """
+    word_count = len(prompt.split())
+    unique_ratio = len(set(prompt.lower().split())) / max(word_count, 1)
+    length_score = min(word_count / 200, 1.0)
+    complexity_score = length_score * 0.6 + unique_ratio * 0.4
+    return min(int(complexity_score * (n_bins - 1)), n_bins - 1)
+
+
+def _clipped_reward(response: InferenceResponse, config: Any) -> float:
+    """quality·w − λ·cost − μ·latency, clipped to [0, 1].
+
+    The core function to tune for research experiments. Shared by the tabular
+    Thompson router and LinTS so their rewards are identical by construction.
+    """
+    if not response.success:
+        return 0.0
+    reward = (
+        response.confidence * config.quality_weight
+        - response.cost_usd * config.cost_penalty
+        - response.latency_ms * config.latency_penalty
+    )
+    return max(0.0, min(1.0, reward))
+
+
+def _no_viable_engine(
+    request: InferenceRequest, decision: RoutingDecision, start: float
+) -> Tuple[InferenceResponse, RoutingDecision]:
+    decision.total_latency_ms = (time.perf_counter() - start) * 1000
+    return InferenceResponse(
+        request_id=request.request_id,
+        engine_id="none",
+        tier=0,
+        content="",
+        success=False,
+        failure_mode=FailureMode.INFRASTRUCTURE,
+        error_message="No viable engine found",
+    ), decision
 
 
 # ═══════════���═══════════════════════════════════════════════════════════════════
@@ -55,12 +97,7 @@ class ArmStats:
     """
     alpha: float = 1.0  # Beta(1,1) = Uniform prior
     beta: float = 1.0
-    total_reward: float = 0.0
     n_pulls: int = 0
-
-    @property
-    def mean_reward(self) -> float:
-        return self.total_reward / max(self.n_pulls, 1)
 
     def sample(self) -> float:
         """Sample from Beta posterior."""
@@ -80,7 +117,6 @@ class ArmStats:
         unnecessarily.
         """
         self.n_pulls += 1
-        self.total_reward += reward
         r = 0.0 if reward < 0.0 else (1.0 if reward > 1.0 else reward)
         y = 1.0 if random.random() < r else 0.0
         self.alpha = max(floor, decay * self.alpha + y)
@@ -126,18 +162,13 @@ class ThompsonSamplingRouter:
             for engine in self.engines:
                 self._arms[(bin_idx, engine.engine_id)] = ArmStats()
 
-        # Track time-varying performance (sliding window)
-        self._recent_rewards: Dict[str, List[float]] = {
-            e.engine_id: [] for e in self.engines
-        }
-
     async def route(self, request: InferenceRequest) -> Tuple[InferenceResponse, RoutingDecision]:
         """Select best engine via Thompson Sampling, then execute."""
         decision = RoutingDecision(request_id=request.request_id)
         start = time.perf_counter()
 
         # Step 1: Estimate input complexity
-        complexity_bin = self._get_complexity_bin(request)
+        complexity_bin = _complexity_bin(request.prompt, self.config.n_complexity_bins)
 
         # Step 2: Sample from posterior for each available engine
         candidates = []
@@ -158,7 +189,7 @@ class ThompsonSamplingRouter:
             candidates.append((sample, engine, arm_key))
 
         if not candidates:
-            return self._empty_response(request, decision, start)
+            return _no_viable_engine(request, decision, start)
 
         # Step 3: Sort by sampled value (highest first) and try in order
         candidates.sort(key=lambda x: x[0], reverse=True)
@@ -181,18 +212,13 @@ class ThompsonSamplingRouter:
             decision.total_cost_usd += response.cost_usd
 
             # Compute reward
-            reward = self._compute_reward(response)
+            reward = _clipped_reward(response, self.config)
 
             # Update played arm's posterior with Bernoulli-trick + discount.
             # Per CD-TS (Algorithm 1, paper/theory.tex) we decay only the played
             # arm, not all arms — this is what the regret analysis requires.
             arm = self._arms[arm_key]
             arm.update(reward, decay=self.config.decay_factor, floor=1.0)
-
-            # Track recent rewards
-            self._recent_rewards[engine.engine_id].append(reward)
-            if len(self._recent_rewards[engine.engine_id]) > 100:
-                self._recent_rewards[engine.engine_id].pop(0)
 
             if response.success and response.confidence > 0.5:
                 decision.final_engine = engine.engine_id
@@ -211,91 +237,10 @@ class ThompsonSamplingRouter:
         decision.total_latency_ms = (time.perf_counter() - start) * 1000
         if best_response:
             return best_response, decision
-        return self._empty_response(request, decision, start)
-
-    def _get_complexity_bin(self, request: InferenceRequest) -> int:
-        """
-        Bin request complexity into discrete categories.
-
-        Complexity signals:
-        - Prompt length (longer = more complex)
-        - Task type
-        - Vocabulary richness (unique words / total words)
-        """
-        prompt = request.prompt
-        word_count = len(prompt.split())
-        unique_ratio = len(set(prompt.lower().split())) / max(word_count, 1)
-
-        # Simple composite score
-        length_score = min(word_count / 200, 1.0)  # Normalize to [0,1]
-        complexity_score = (length_score * 0.6 + unique_ratio * 0.4)
-
-        # Map to bin
-        bin_idx = int(complexity_score * (self.config.n_complexity_bins - 1))
-        return min(bin_idx, self.config.n_complexity_bins - 1)
-
-    def _compute_reward(self, response: InferenceResponse) -> float:
-        """
-        Reward function: quality - ��·cost - μ·latency, clipped to [0, 1].
-
-        This is the core function to tune for your research experiments.
-        """
-        if not response.success:
-            return 0.0
-
-        quality = response.confidence * self.config.quality_weight
-        cost_term = response.cost_usd * self.config.cost_penalty
-        latency_term = response.latency_ms * self.config.latency_penalty
-
-        reward = quality - cost_term - latency_term
-        return max(0.0, min(1.0, reward))
-
-    def _empty_response(
-        self, request: InferenceRequest, decision: RoutingDecision, start: float
-    ) -> Tuple[InferenceResponse, RoutingDecision]:
-        decision.total_latency_ms = (time.perf_counter() - start) * 1000
-        return InferenceResponse(
-            request_id=request.request_id,
-            engine_id="none",
-            tier=0,
-            content="",
-            success=False,
-            failure_mode=FailureMode.INFRASTRUCTURE,
-            error_message="No viable engine found",
-        ), decision
-
-    def get_arm_stats(self) -> Dict[str, dict]:
-        """Export arm statistics for analysis."""
-        result = {}
-        for (bin_idx, engine_id), arm in self._arms.items():
-            key = f"bin{bin_idx}_{engine_id}"
-            result[key] = {
-                "alpha": round(arm.alpha, 3),
-                "beta": round(arm.beta, 3),
-                "mean_reward": round(arm.mean_reward, 4),
-                "n_pulls": arm.n_pulls,
-                "expected_value": round(arm.alpha / (arm.alpha + arm.beta), 4),
-            }
-        return result
-
-    def get_engine_preferences(self) -> dict[int, Optional[str]]:
-        """For each complexity bin, which engine does the policy prefer?"""
-        preferences: dict[int, Optional[str]] = {}
-        for bin_idx in range(self.config.n_complexity_bins):
-            best_engine: Optional[str] = None
-            best_ev: float = -1.0
-            for engine in self.engines:
-                arm = self._arms.get((bin_idx, engine.engine_id))
-                if arm:
-                    ev: float = arm.alpha / (arm.alpha + arm.beta)
-                    if ev > best_ev:
-                        best_ev = ev
-                        best_engine = engine.engine_id
-            preferences[bin_idx] = best_engine
-        return preferences
+        return _no_viable_engine(request, decision, start)
 
 
-# ���══════════════════��═══════════════════════���═══════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════════════
 # CONTEXTUAL MDP ROUTER (Q-Learning)
 # ═══════��════════════��══════════════════════════════════════════════════════════
 
@@ -379,7 +324,7 @@ class MDPRouter:
         decision = RoutingDecision(request_id=request.request_id)
         start = time.perf_counter()
 
-        complexity_bin = self._get_complexity_bin(request)
+        complexity_bin = _complexity_bin(request.prompt, self.config.n_complexity_bins)
         budget = request.max_cost or self.config.max_budget
         budget_remaining = 1.0
         self._min_tier = request.min_tier  # consumed by _select_action
@@ -576,49 +521,6 @@ class MDPRouter:
             self._epsilon * self.config.epsilon_decay,
         )
 
-    def _get_complexity_bin(self, request: InferenceRequest) -> int:
-        """Same binning as Thompson router for consistency."""
-        prompt = request.prompt
-        word_count = len(prompt.split())
-        unique_ratio = len(set(prompt.lower().split())) / max(word_count, 1)
-        length_score = min(word_count / 200, 1.0)
-        complexity_score = length_score * 0.6 + unique_ratio * 0.4
-        bin_idx = int(complexity_score * (self.config.n_complexity_bins - 1))
-        return min(bin_idx, self.config.n_complexity_bins - 1)
-
-    def get_policy_summary(self) -> dict:
-        """Summarize learned policy for analysis."""
-        return {
-            "episode_count": self._episode_count,
-            "epsilon": round(self._epsilon, 4),
-            "q_table_size": len(self._q_table),
-            "action_names": [e.engine_id for e in self.engines] + ["STOP"],
-        }
-
-    def get_q_table_snapshot(self) -> Dict[str, list]:
-        """Export Q-table for visualization."""
-        snapshot = {}
-        for state_key, q_values in self._q_table.items():
-            key_str = str(state_key)
-            snapshot[key_str] = q_values.tolist()
-        return snapshot
-
-    def export_policy(self) -> dict:
-        """Export the learned policy as a deterministic mapping (for deployment)."""
-        policy = {}
-        for state_key, q_values in self._q_table.items():
-            best_action = int(np.argmax(q_values))
-            action_names = [e.engine_id for e in self.engines] + ["STOP"]
-            policy[str(state_key)] = {
-                "action": action_names[best_action],
-                "q_value": round(float(q_values[best_action]), 4),
-                "all_q_values": {
-                    name: round(float(v), 4)
-                    for name, v in zip(action_names, q_values)
-                },
-            }
-        return policy
-
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # LINEAR CONTEXTUAL THOMPSON SAMPLING (LinTS)
@@ -633,7 +535,7 @@ class MDPRouter:
 # prompts is then automatic: prompts with nearby features share statistical
 # strength. The default feature map is lightweight and dependency-free, but any
 # encoder (e.g. sentence-transformers/all-MiniLM-L6-v2) can be supplied via
-# `feature_fn` — see `make_embedding_feature_fn`.
+# `feature_fn`.
 
 
 def prompt_features(prompt: str) -> np.ndarray:
@@ -661,25 +563,6 @@ def prompt_features(prompt: str) -> np.ndarray:
         1.0 if "?" in prompt else 0.0,    # is a question
         min(n_chars / 1000.0, 1.0),       # raw character budget
     ], dtype=float)
-
-
-def make_embedding_feature_fn(model_name: str = "all-MiniLM-L6-v2") -> Callable[[str], np.ndarray]:
-    """Build a `feature_fn` that maps a prompt to a normalized semantic embedding.
-
-    Optional path to fully semantic contexts (Step 2 of the research plan). Loads
-    `sentence-transformers` lazily so the default LinTS router stays
-    dependency-free. The returned vector is L2-normalized and prefixed with a
-    bias term, matching `prompt_features`' convention.
-    """
-    from sentence_transformers import SentenceTransformer
-
-    encoder = SentenceTransformer(model_name)
-
-    def feature_fn(prompt: str) -> np.ndarray:
-        emb = encoder.encode([prompt], normalize_embeddings=True)[0]
-        return np.concatenate([[1.0], np.asarray(emb, dtype=float)])
-
-    return feature_fn
 
 
 class LinTSConfig(BaseModel):
@@ -780,7 +663,7 @@ class LinTSRouter:
             candidates.append((sample, engine))
 
         if not candidates:
-            return self._empty_response(request, decision, start)
+            return _no_viable_engine(request, decision, start)
 
         candidates.sort(key=lambda c: c[0], reverse=True)
 
@@ -797,7 +680,7 @@ class LinTSRouter:
             response = await engine.predict(request)
             decision.total_cost_usd += response.cost_usd
 
-            reward = self._compute_reward(response)
+            reward = _clipped_reward(response, self.config)
             self._arms[engine.engine_id].update(x, reward)
 
             if response.success and response.confidence > 0.5:
@@ -816,41 +699,5 @@ class LinTSRouter:
         decision.total_latency_ms = (time.perf_counter() - start) * 1000
         if best_response:
             return best_response, decision
-        return self._empty_response(request, decision, start)
+        return _no_viable_engine(request, decision, start)
 
-    def _compute_reward(self, response: InferenceResponse) -> float:
-        """Identical reward to ThompsonSamplingRouter for fair comparison."""
-        if not response.success:
-            return 0.0
-        quality = response.confidence * self.config.quality_weight
-        cost_term = response.cost_usd * self.config.cost_penalty
-        latency_term = response.latency_ms * self.config.latency_penalty
-        return max(0.0, min(1.0, quality - cost_term - latency_term))
-
-    def _empty_response(
-        self, request: InferenceRequest, decision: RoutingDecision, start: float
-    ) -> Tuple[InferenceResponse, RoutingDecision]:
-        decision.total_latency_ms = (time.perf_counter() - start) * 1000
-        return InferenceResponse(
-            request_id=request.request_id,
-            engine_id="none",
-            tier=0,
-            content="",
-            success=False,
-            failure_mode=FailureMode.INFRASTRUCTURE,
-            error_message="No viable engine found",
-        ), decision
-
-    def get_arm_stats(self) -> Dict[str, dict]:
-        """Export per-engine posterior summaries for analysis."""
-        result = {}
-        for engine in self.engines:
-            arm = self._arms[engine.engine_id]
-            if arm._dirty:
-                arm._refresh()
-            result[engine.engine_id] = {
-                "n_pulls": arm.n_pulls,
-                "theta_mean": [round(float(v), 4) for v in arm._mu],
-                "feature_dim": arm.d,
-            }
-        return result

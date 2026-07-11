@@ -5,7 +5,6 @@ Tier 1: Cheapest, fastest, but least capable. Good for simple classification,
 entity extraction, and short-form generation.
 """
 
-import asyncio
 import time
 from typing import Any, Optional
 
@@ -123,20 +122,4 @@ class OllamaEngine(BaseEngine):
         if word_count > 5:
             return 0.6
         return 0.4
-
-    def _failure_response(
-        self, request: InferenceRequest, mode: FailureMode, latency: float, msg: str
-    ) -> InferenceResponse:
-        return InferenceResponse(
-            request_id=request.request_id,
-            engine_id=self.engine_id,
-            tier=self.tier,
-            content="",
-            confidence=0.0,
-            latency_ms=latency,
-            cost_usd=0.0,
-            success=False,
-            failure_mode=mode,
-            error_message=msg,
-        )
 

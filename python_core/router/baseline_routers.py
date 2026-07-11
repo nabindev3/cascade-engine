@@ -20,8 +20,7 @@ fall back to a mock. Mock fallbacks were the original methodological bug.
 """
 
 import time
-from pydantic import BaseModel
-from typing import List, Optional, Tuple, Any
+from typing import List, Optional, Tuple
 
 from ..engines.base import (
     BaseEngine,
@@ -31,10 +30,6 @@ from ..engines.base import (
     InferenceResponse,
 )
 from .cascade_router import RoutingDecision
-
-
-class BaselineConfig(BaseModel):
-    max_cost_per_request: float = 0.05
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -87,11 +82,11 @@ class FrugalGPTRouter:
     def __init__(
         self,
         engines: List[BaseEngine],
-        config: Optional[BaselineConfig] = None,
+        max_cost_per_request: float = 0.05,
         threshold: float = 0.5,
         scorer: Optional[_RewardModelScorer] = None,
     ):
-        self.config = config or BaselineConfig()
+        self.max_cost_per_request = max_cost_per_request
         self.engines = sorted(engines, key=lambda e: e.tier)
         self.threshold = threshold
         self.scorer = scorer or _RewardModelScorer()
@@ -109,7 +104,7 @@ class FrugalGPTRouter:
             if request.min_tier and engine.tier < request.min_tier:
                 continue
             est = engine.estimated_cost(request)
-            if cumulative_cost + est > self.config.max_cost_per_request:
+            if cumulative_cost + est > self.max_cost_per_request:
                 decision.escalation_reasons.append(f"{engine.engine_id}: budget")
                 continue
 
@@ -200,12 +195,10 @@ class RouteLLMRouter:
     def __init__(
         self,
         engines: List[BaseEngine],
-        config: Optional[BaselineConfig] = None,
         threshold_low: float = 0.33,
         threshold_high: float = 0.66,
         predictor: Optional[_RouteLLMPredictor] = None,
     ):
-        self.config = config or BaselineConfig()
         self.engines = sorted(engines, key=lambda e: e.tier)
         self.threshold_low = threshold_low
         self.threshold_high = threshold_high

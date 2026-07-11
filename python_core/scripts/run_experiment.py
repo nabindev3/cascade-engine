@@ -133,21 +133,9 @@ def build_engines(mode: str = "auto") -> tuple:
         ], "FakeEngine (smoke run — results not real)"
     try:
         from ..config.loader import load_config
-        from ..engines.local_engine import OllamaEngine
-        from ..engines.cloud_engine import create_mid_tier_engine, create_premium_engine
+        from ..engines import build_engines_from_config
 
-        config: dict[str, Any] = load_config()
-        engines: List[BaseEngine] = []
-        if config.get("engines", {}).get("local", {}).get("enabled", True):
-            engines.append(OllamaEngine(config=config.get("engines", {}).get("local", {})))
-        if config.get("engines", {}).get("mid", {}).get("enabled", True):
-            mid_cfg = config.get("engines", {}).get("mid", {})
-            if mid_cfg.get("api_key"):
-                engines.append(create_mid_tier_engine(mid_cfg))
-        if config.get("engines", {}).get("premium", {}).get("enabled", True):
-            premium_cfg = config.get("engines", {}).get("premium", {})
-            if premium_cfg.get("api_key"):
-                engines.append(create_premium_engine(premium_cfg))
+        engines: List[BaseEngine] = build_engines_from_config(load_config())
         if engines:
             return engines, "real engines from config.yaml"
     except Exception as e:
@@ -270,7 +258,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
     print(f"  manifest.json  — provenance (git SHA, deps, dataset hash)")
     print(f"  raw_stats.json — per-router aggregate stats")
     print(f"  summary.txt    — this report")
-    print(f"  pareto.csv     — for plotting (see scripts/plot_pareto.py)")
+    print(f"  pareto.csv     — for plotting (see scripts/make_figures.py)")
     return 0
 
 

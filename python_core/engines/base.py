@@ -157,10 +157,22 @@ class BaseEngine(ABC):
         elif self._consecutive_failures >= 1:
             self._status = EngineStatus.DEGRADED
 
-    def reset_circuit(self) -> None:
-        """Manually reset circuit breaker (e.g., after cooldown period)."""
-        self._status = EngineStatus.HEALTHY
-        self._consecutive_failures = 0
+    def _failure_response(
+        self, request: InferenceRequest, mode: FailureMode, latency: float, msg: str
+    ) -> InferenceResponse:
+        """Standard failed-inference response, shared by all engines."""
+        return InferenceResponse(
+            request_id=request.request_id,
+            engine_id=self.engine_id,
+            tier=self.tier,
+            content="",
+            confidence=0.0,
+            latency_ms=latency,
+            cost_usd=0.0,
+            success=False,
+            failure_mode=mode,
+            error_message=msg,
+        )
 
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__} id={self.engine_id} tier={self.tier} status={self._status.value}>"

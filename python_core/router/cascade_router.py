@@ -56,7 +56,6 @@ class RouterConfig(BaseModel):
     max_cost_per_request: float — hard budget ceiling per request in USD.
     reliability_ema_alpha: float — smoothing factor for reliability EMA (0 < α ≤ 1).
     min_reliability_to_attempt: float — skip engine if reliability below this.
-    enable_parallel_fallback: bool — if True, fire next tier in parallel on low confidence.
     enable_local_fallback: bool — if True, when every tier at/above the request's
         min_tier fails, retry the cheaper tiers that min_tier originally skipped.
         This is the "downgrade to local" safety net: a degraded answer from a local
@@ -66,9 +65,7 @@ class RouterConfig(BaseModel):
     max_cost_per_request: float = 0.05  # $0.05 default ceiling
     reliability_ema_alpha: float = 0.1
     min_reliability_to_attempt: float = 0.3
-    enable_parallel_fallback: bool = False
     enable_local_fallback: bool = True
-    timeout_per_tier_ms: float = 30000.0
 
     # SLA constraints (Step 5 — risk-sensitive CMDP-style caps).
     # When a request carries `latency_slo_ms`, engines whose risk-adjusted
@@ -173,13 +170,9 @@ class CascadeRouter:
 
             # Check confidence against tier threshold
             threshold: float = self.config.confidence_thresholds.get(engine.tier, 0.0)
-            
-            # Critic Model Mock (Confidence Scoring)
-            if response.confidence < threshold and response.confidence > 0.1:
-                # Mocking a critic review that sometimes boosts or penalizes confidence
-                response.confidence = response.confidence * 0.9
 
-            if response.confidence >= threshold or engine.tier == max(e.tier for e in self.engines):
+            # Engines are sorted by tier, so the last one is the top tier.
+            if response.confidence >= threshold or engine.tier == self.engines[-1].tier:
                 # Accept this response
                 decision.final_engine = engine.engine_id
                 decision.final_tier = engine.tier
